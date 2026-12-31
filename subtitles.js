@@ -1219,7 +1219,29 @@
     state.sourceLang = track.languageCode;
     const kind = classifyLang(track.languageCode);
 
-    // 已是繁體中文：開原生字幕就好，不疊自己的層
+    // 講中文：不用大對話框。有中文字幕軌就顯示底部原生字幕；
+    // 影片本身已有內建字幕時外掛不疊加顯示
+    const spoken = info.tracks.find((t) => t.kind === "asr") ||
+      info.current || track;
+    if (/^zh/.test(classifyLang(spoken.languageCode))) {
+      const zhTrack = info.tracks.find(
+        (t) => /^zh/.test(classifyLang(t.languageCode)));
+      if (zhTrack) {
+        state.mode = "native";
+        state.weEnabledCaptions = true;
+        await bridge("enableCaptions", zhTrack).catch(() => {});
+        hideNativeCaptions(false);
+        showOverlay("", "");
+        setStatus("native", "講中文：底部原生字幕，不用對話框");
+      } else {
+        state.mode = "none";
+        showOverlay("", "");
+        setStatus("none", "講中文且無字幕軌，不顯示外掛字幕");
+      }
+      return;
+    }
+
+    // 講外語但已有繁中字幕軌：開原生繁中字幕
     if (kind === "zh-Hant") {
       state.mode = "native";
       state.weEnabledCaptions = true;
@@ -1227,7 +1249,6 @@
       hideNativeCaptions(false);
       showOverlay("", "");
       setStatus("native", "已是繁體中文，自動開啟字幕");
-      toast("繁體中文字幕已開啟");
       return;
     }
 
