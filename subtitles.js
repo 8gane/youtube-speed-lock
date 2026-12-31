@@ -725,10 +725,19 @@
     const mainPx = settings.subStyle === "bubble" ? fontPx : base;
     overlayMain.style.fontSize = mainPx + "px";
     overlayOrig.style.fontSize = mainPx * 0.72 + "px";
-    overlayMain.textContent = mainText || "";
+    // 直排時所有括號自動旋轉，匹配直排正常顯示
+    const setText = (el, t) => {
+      if (settings.subVertical !== false && t && /[（）「」『』【】〔〕〈〉《》\[\]［］]/.test(t)) {
+        el.innerHTML = t.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+          .replace(/[（）「」『』【】〔〕〈〉《》\[\]［］]/g,
+            (c) => '<span style="display:inline-block;transform:rotate(90deg)">' +
+              c + "</span>");
+      } else el.textContent = t || "";
+    };
+    setText(overlayMain, mainText || "");
     overlayMain.style.display = mainText ? "" : "none";
     const showOrig = settings.bilingual && origText && origText !== mainText;
-    overlayOrig.textContent = showOrig ? origText : "";
+    setText(overlayOrig, showOrig ? origText : "");
     overlayOrig.style.display = showOrig ? "" : "none";
     overlay.style.display = mainText || showOrig ? "flex" : "none";
     // 字體自動適應框：量測實際尺寸，超出就縮小直到完整留在框內
