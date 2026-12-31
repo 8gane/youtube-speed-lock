@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<title>YouTube 固定倍速＋繁中字幕</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 300px;
+    font-family: -apple-system, "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: #fff; color: #0f0f0f;
+    padding: 16px;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #212121; color: #f1f1f1; }
+    .speed-btn { background: #333; color: #f1f1f1; }
+    .speed-btn:hover { background: #444; }
+    .hint, .state, .row-label { color: #aaa; }
+    select { background: #333; color: #f1f1f1; border-color: #555; }
+    .ai-btn { background: #333; color: #f1f1f1; border-color: #555; }
+    hr { border-color: #444; }
+  }
+  .header { display: flex; align-items: center; justify-content: space-between; }
+  .title { font-size: 15px; font-weight: 700; }
+  .switch { position: relative; width: 44px; height: 24px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .track {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: #c7c7c7; cursor: pointer; transition: background .15s;
+  }
+  .track::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; transition: transform .15s;
+    box-shadow: 0 1px 3px rgba(0,0,0,.35);
+  }
+  .switch input:checked + .track { background: #cc0000; }
+  .switch input:checked + .track::after { transform: translateX(20px); }
+  .current {
+    text-align: center; font-size: 40px; font-weight: 800;
+    margin: 14px 0 2px; line-height: 1;
+  }
+  .current small { font-size: 18px; font-weight: 600; }
+  .state { text-align: center; font-size: 12px; color: #888; margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .speed-btn {
+    border: none; border-radius: 10px; padding: 10px 0;
+    background: #f0f0f0; color: #0f0f0f;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .speed-btn:hover { background: #e2e2e2; }
+  .speed-btn.active { background: #cc0000; color: #fff; }
+  .speed-btn.big { font-size: 16px; padding: 12px 0; }
+  .row-label { font-size: 12px; color: #888; margin: 14px 0 6px; }
+  input[type="range"] { width: 100%; accent-color: #cc0000; }
+  .hint { font-size: 12px; color: #888; line-height: 1.6; margin-top: 14px; }
+  .check-row {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; margin-top: 14px; cursor: pointer;
+  }
+  .check-row input { width: 16px; height: 16px; accent-color: #cc0000; flex: none; }
+  body.off .current, body.off .grid, body.off #slider { opacity: .35; pointer-events: none; }
+  hr { border: none; border-top: 1px solid #e5e5e5; margin: 18px 0 4px; }
+  select {
+    width: 100%; padding: 8px; border-radius: 8px;
+    border: 1px solid #ccc; font-size: 13px; background: #fff; color: #0f0f0f;
+  }
+  .sub-status {
+    font-size: 12px; line-height: 1.6; margin-top: 10px;
+    background: rgba(204,0,0,.08); border-radius: 8px; padding: 8px 10px;
+    position: sticky; top: 8px; z-index: 5;
+    backdrop-filter: blur(6px);
+  }
+  .ai-btn {
+    width: 100%; margin-top: 10px; padding: 10px 0;
+    border-radius: 10px; border: 1px solid #ccc;
+    background: #f0f0f0; color: #0f0f0f;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .ai-btn:hover { border-color: #cc0000; color: #cc0000; }
+  body.subs-off .subs-body { opacity: .35; pointer-events: none; }
+  input[type="text"], input[type="password"] {
+    width: 100%; padding: 8px; border-radius: 8px;
+    border: 1px solid #ccc; font-size: 13px; background: #fff; color: #0f0f0f;
+  }
+  @media (prefers-color-scheme: dark) {
+    input[type="text"], input[type="password"] { background: #333; color: #f1f1f1; border-color: #555; }
+  }
+  .color-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+  .color-grid label { font-size: 12px; color: #888; display: flex; flex-direction: column; gap: 6px; }
+  .color-grid input[type="color"] { width: 100%; height: 36px; border: none; background: none; cursor: pointer; padding: 0; }
+  .preview {
+    margin-top: 14px; border-radius: 10px; padding: 22px 10px;
+    background: linear-gradient(135deg, #3a3a3a, #141414);
+    display: flex; justify-content: center;
+  }
+  .preview span {
+    padding: 4px 14px; border-radius: 8px; line-height: 1.4; text-align: center;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">固定倍速</div>
+    <label class="switch" title="開啟／關閉固定倍速">
+      <input type="checkbox" id="enabled">
+      <span class="track"></span>
+    </label>
+  </div>
+
+  <div class="current"><span id="currentSpeed">2</span><small>x</small></div>
+  <div class="state" id="stateText">每一支影片都固定這個速度</div>
+
+  <div class="grid" id="quickGrid"></div>
+
+  <div class="row-label">微調（0.25x – 4x）</div>
+  <input type="range" id="slider" min="0.25" max="4" step="0.05" value="2">
+
+  <label class="check-row">
+    <input type="checkbox" id="liveNormal">
+    <span>直播自動回到 1x（直播結束恢復固定倍速）</span>
+  </label>
+
+  <hr>
+
+  <div class="header" style="margin-top:10px">
+    <div class="title">繁體中文字幕</div>
+    <label class="switch" title="開啟／關閉自動繁中字幕">
+      <input type="checkbox" id="subsEnabled">
+      <span class="track"></span>
+    </label>
+  </div>
+
+  <div class="subs-body">
+    <div class="sub-status" id="subStatus">開一支非中文影片，會自動把字幕翻成繁體中文。</div>
+
+    <div class="row-label">翻譯引擎（日文／英文 → 台灣繁體中文）</div>
+    <select id="subEngine">
+      <option value="auto">自動（AI 精準翻譯優先，失敗退回 Chrome AI／YouTube）</option>
+      <option value="llm">只用 AI 精準翻譯（最精准，需金鑰）</option>
+      <option value="chrome">只用 Chrome 內建 AI（裝置端，免金鑰）</option>
+      <option value="youtube">只用 YouTube 翻譯軌</option>
+    </select>
+
+    <div class="row-label">AI 供應商（最精准路線）</div>
+    <select id="llmProvider">
+      <option value="gemini">Google Gemini（有免費金鑰，推薦先試）</option>
+      <option value="meta">Meta Muse（Meta Model API，付費）</option>
+      <option value="claude">Claude（Anthropic API，付費）</option>
+      <option value="deepseek">DeepSeek</option>
+      <option value="openai">OpenAI</option>
+      <option value="openrouter">OpenRouter</option>
+      <option value="groq">Groq</option>
+      <option value="ollama">Ollama（本機，免金鑰）</option>
+      <option value="custom">自訂 OpenAI 相容端點</option>
+    </select>
+    <div class="row-label">API 金鑰（只存在這台電腦，不同步、不上傳到別處）</div>
+    <input type="password" id="llmKey" placeholder="貼上金鑰，不要貼到聊天室" autocomplete="off">
+    <div class="row-label">模型</div>
+    <input type="text" id="llmModel" placeholder="模型名稱">
+    <div class="row-label">端點 Base URL</div>
+    <input type="text" id="llmBase" placeholder="https://…/v1">
+    <button class="ai-btn" id="llmSaveBtn">儲存並測試 AI 翻譯</button>
+    <div class="hint" id="llmHint">免費 Gemini 金鑰：到 aistudio.google.com/apikey 用 Google 帳號建立（不用信用卡），貼到上面即可。字幕文字會送到你選的供應商翻譯；免費版內容可能被供應商用於改進產品，介意就用付費或本機 Ollama。</div>
+
+    <label class="check-row">
+      <input type="checkbox" id="bilingual">
+      <span>雙語顯示（原文小字＋繁中大字）</span>
+    </label>
+
+    <div class="row-label">字幕樣式</div>
+    <select id="subStyle">
+      <option value="bubble">漫畫對話框（人頭旁邊）</option>
+      <option value="bar">底部字幕條</option>
+    </select>
+
+    <div class="row-label">對話框款式</div>
+    <select id="subBubbleShape">
+      <option value="oval">經典橢圓（一般對話）</option>
+      <option value="cloud">雲朵（思考／心聲）</option>
+      <option value="spiky">爆炸（大喊／驚訝）</option>
+      <option value="rect">圓角方框（旁白感）</option>
+    </select>
+
+    <label class="check-row">
+      <input type="checkbox" id="subVertical">
+      <span>字幕直排（由右至左，左右位置自動）</span>
+    </label>
+
+    <button id="facePermBtn" type="button">啟用人臉跟隨（授權畫面擷取）</button>
+    <div class="hint" id="facePermHint"></div>
+
+    <label class="check-row">
+      <input type="checkbox" id="subBubbleAuto">
+      <span>自動辨識人頭（對話框放人頭旁邊、不遮臉）</span>
+    </label>
+
+    <div class="row-label">對話框位置（自動辨識不到時用）</div>
+    <select id="subBubbleSide">
+      <option value="right">右上（尾巴朝左下）</option>
+      <option value="left">左上（尾巴朝右下）</option>
+    </select>
+    <div class="row-label">對話框高度（距頂部）</div>
+    <input type="range" id="subBubbleTop" min="2" max="55" step="1" value="8">
+
+    <div class="row-label">字幕大小</div>
+    <input type="range" id="subScale" min="0.7" max="1.8" step="0.1" value="1">
+
+    <div class="row-label">字幕位置（距底部高度）</div>
+    <input type="range" id="subBottom" min="2" max="45" step="1" value="11">
+
+    <div class="row-label">對齊</div>
+    <select id="subAlign">
+      <option value="center">置中</option>
+      <option value="left">靠左</option>
+      <option value="right">靠右</option>
+    </select>
+
+    <div class="row-label">字體</div>
+    <select id="subFont">
+      <option value="pingfang">蘋方（Mac 預設）</option>
+      <option value="jhenghei">微軟正黑體（Windows）</option>
+      <option value="noto">Noto Sans TC 思源黑體</option>
+      <option value="serif">宋體／明體</option>
+      <option value="kai">楷體</option>
+      <option value="rounded">圓體</option>
+    </select>
+
+    <label class="check-row">
+      <input type="checkbox" id="subBold">
+      <span>粗體</span>
+    </label>
+
+    <div class="color-grid">
+      <label>文字顏色<input type="color" id="subColor" value="#ffffff"></label>
+      <label>背景顏色<input type="color" id="subBg" value="#000000"></label>
+    </div>
+    <div class="row-label">背景不透明度（對話框／字幕條共用）</div>
+    <input type="range" id="subBgOpacity" min="0" max="1" step="0.05" value="0.72">
+
+    <div class="preview" id="subPreview"><span id="subPreviewText">這是繁體中文字幕預覽，台灣用詞。</span></div>
+
+    <button class="ai-btn" id="aiModelBtn">啟用／下載 Chrome AI 翻譯模型</button>
+    <div class="hint" id="aiModelHint">第一次用 AI 翻譯要下載語言包（每個語言一次），按上面按鈕下載。需要桌面版 Chrome 138 以上。</div>
+  </div>
+
+  <p class="hint">非繁中影片會自動開字幕並翻成繁體中文；已是繁中就直接開原生字幕。影片完全沒有字幕軌時無法翻譯。</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

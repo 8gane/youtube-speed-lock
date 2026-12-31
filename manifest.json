@@ -1,0 +1,49 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "YouTube 固定倍速＋繁中字幕"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.youtube.com/*"
+      ],
+      "js": [
+        "inject.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*"
+      ],
+      "js": [
+        "content.js",
+        "subtitles.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "description": "固定 YouTube 播放速度（直播自動 1x）；日文/英文等非繁中影片自動開字幕，用 AI 精準翻成台灣繁體中文，字幕大小位置顏色字體可調。",
+  "host_permissions": [
+    "*://*.youtube.com/*"
+  ],
+  "manifest_version": 3,
+  "name": "YouTube 固定倍速＋繁中字幕",
+  "permissions": [
+    "storage"
+  ],
+  "version": "2.7.3",
+  "optional_host_permissions": [
+    "<all_urls>",
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ]
+}
