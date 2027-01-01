@@ -358,13 +358,3 @@ facePermBtn.addEventListener("click", async () => {
   refreshFacePerm();
 });
 refreshFacePerm();
-
-// 分類頁籤：影片加速／字幕設定
-const showTab = (subs) => {
-  $("tabSpeed").style.display = subs ? "none" : "";
-  $("tabSubs").style.display = subs ? "" : "none";
-  $("tabBtnSpeed").classList.toggle("active", !subs);
-  $("tabBtnSubs").classList.toggle("active", subs);
-};
-$("tabBtnSpeed").addEventListener("click", () => showTab(false));
-$("tabBtnSubs").addEventListener("click", () => showTab(true));

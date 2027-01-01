@@ -338,6 +338,131 @@
   // Chrome 不支援 FaceDetector 時的備援：擷取畫面，用膚色區塊找臉，
   // 用臉下半部（嘴巴區）畫面變化判斷誰在講話。全部在本機處理。
   let prevGray = null;
+
+
+  // MediaPipe Face Landmarker 3D Face Mesh（478 點，Apache-2.0）第一優先：
+  // 在 offscreen document 執行（content script 載 ESM/WASM 會被頁面 CSP 擋），
+  // 這裡只裁切播放器畫面送過去，拿回臉框/yaw/嘴巴開合。
+  // 失敗退回自寫膚色輪廓版，狀態行明示目前引擎與失敗原因。
+  let mpFailUntil = 0, meshFailReason = "";
+  let faceEngine = "膚色輪廓";
+  async function detectFacesByMesh(video) {
+    if (Date.now() < mpFailUntil) return false;
+    const player = video.closest(".html5-video-player") || video;
+    const rect = player.getBoundingClientRect();
+    if (rect.width < 200 || rect.height < 120) return false;
+    const res = await chrome.runtime.sendMessage({ type: "captureTab" })
+      .catch(() => null);
+    if (!res || !res.dataUrl) {
+      meshFailReason = "畫面擷取失敗" + (res && res.error ? "：" + res.error : "");
+      return false;
+    }
+    const img = new Image();
+    await new Promise((ok, ng) => {
+      img.onload = ok; img.onerror = ng; img.src = res.dataUrl;
+    });
+    // captureVisibleTab 回傳的是分頁 viewport 影像；rect 是 CSS px。
+    // X/Y 分別換算（縮放、側邊欄或裝置像素比造成比例不同時也正確），
+    // 播放器超出 viewport 時夾取來源並等比例放回目的地，避免座標偏移。
+    const scaleX = (img.naturalWidth || img.width) / window.innerWidth;
+    const scaleY = (img.naturalHeight || img.height) / window.innerHeight;
+    const srcX = rect.left * scaleX, srcY = rect.top * scaleY;
+    const srcW = rect.width * scaleX, srcH = rect.height * scaleY;
+    const clipX = Math.max(0, srcX), clipY = Math.max(0, srcY);
+    const clipR = Math.min(img.naturalWidth || img.width, srcX + srcW);
+    const clipB = Math.min(img.naturalHeight || img.height, srcY + srcH);
+    if (clipR - clipX < 40 || clipB - clipY < 40) {
+      meshFailReason = "播放器不在擷取畫面內";
+      return false;
+    }
+    // 先以擷取原解析度裁出完整播放器，象限再從這張放大，
+    // 小臉不會先被全畫面縮小一次。
+    const full = document.createElement("canvas");
+    full.width = Math.max(320, Math.round(srcW));
+    full.height = Math.max(180, Math.round(srcH));
+    full.getContext("2d").drawImage(img, clipX, clipY,
+      clipR - clipX, clipB - clipY,
+      (clipX - srcX) / srcW * full.width,
+      (clipY - srcY) / srcH * full.height,
+      (clipR - clipX) / srcW * full.width,
+      (clipB - clipY) / srcH * full.height);
+
+    // 全畫面先試；少於 3 張再補跑四個象限合併去重。象限用 62% 寬高並互相重疊，
+    // 避免臉剛好跨在中央分界被切半；每塊都放大到 960 寬送 Mesh，
+    // 右下/左下角的小臉在象限裡相對變大，全部換算回全畫面座標合併。
+    const T = 0.62, O = 1 - T;
+    const tiles = [
+      { name: "全畫面", x: 0, y: 0, w: 1, h: 1 },
+      { name: "右下", x: O, y: O, w: T, h: T },
+      { name: "左下", x: 0, y: O, w: T, h: T },
+      { name: "右上", x: O, y: 0, w: T, h: T },
+      { name: "左上", x: 0, y: 0, w: T, h: T },
+    ];
+    let lastError = "";
+    const collected = [];
+    for (let ti = 0; ti < tiles.length; ti++) {
+      const tile = tiles[ti];
+      // 效能：全畫面已抓到 3 張以上就不補跑象限；少於 3 張才全跑合併
+      if (ti > 0 && collected.length >= 3) break;
+      const W = 960;
+      const H = Math.max(120, Math.round(
+        W * (full.height * tile.h) / (full.width * tile.w)));
+      const canvas = document.createElement("canvas");
+      canvas.width = W; canvas.height = H;
+      canvas.getContext("2d").drawImage(full,
+        tile.x * full.width, tile.y * full.height,
+        tile.w * full.width, tile.h * full.height, 0, 0, W, H);
+      const out = await chrome.runtime.sendMessage({
+        type: "meshDetect", dataUrl: canvas.toDataURL("image/jpeg", 0.85),
+      }).catch((e) => ({ error: String(e && e.message || e) }));
+      if (!out || out.error) {
+        lastError = (out && out.error) || "offscreen 無回應";
+        continue;
+      }
+      if (!out.faces || !out.faces.length) continue;
+      const now = Date.now();
+      for (const f of out.faces) {
+        const face = {
+          ...f,
+          left: tile.x + f.left * tile.w,
+          right: tile.x + f.right * tile.w,
+          top: tile.y + f.top * tile.h,
+          bottom: tile.y + f.bottom * tile.h,
+          mouthY: f.mouthY == null ? null : tile.y + f.mouthY * tile.h,
+          at: now, score: 0, featureScore: 6, backOfHead: false, motion: 0,
+        };
+        face.cx = (face.left + face.right) / 2;
+        face.cy = (face.top + face.bottom) / 2;
+        // 信心代理：臉面積（全畫面抓到的通常較完整）
+        face.confidence = (face.right - face.left) * (face.bottom - face.top);
+        if (face.right > face.left && face.bottom > face.top)
+          collected.push(face);
+      }
+    }
+    if (collected.length) {
+      // 去重：中心差 <0.08 視為同一張，留信心高者；最多 6 張
+      const deduped = [];
+      for (const f of collected.sort((a, b) => b.confidence - a.confidence)) {
+        if (!deduped.some((d) =>
+            Math.abs(d.cx - f.cx) < 0.08 && Math.abs(d.cy - f.cy) < 0.08))
+          deduped.push(f);
+        if (deduped.length >= 6) break;
+      }
+      deduped.sort((a, b) => a.cx - b.cx);
+      faceEngine = "3D Face Mesh";
+      meshFailReason = "";
+      updateSpeaker(deduped, Date.now(), true);
+      return true;
+    }
+    if (lastError) {
+      mpFailUntil = Date.now() + 60000;
+      meshFailReason = lastError;
+    } else {
+      meshFailReason = "Mesh 全畫面＋四象限都偵測不到臉";
+    }
+    return false; // 後腦勺等交給輪廓版
+  }
+
   async function detectFacesBySkin(video) {
     const player = video.closest(".html5-video-player") || video;
     const rect = player.getBoundingClientRect();
@@ -350,41 +475,45 @@
     }
     const img = new Image();
     await new Promise((ok, ng) => { img.onload = ok; img.onerror = ng; img.src = res.dataUrl; });
-    const scale = img.width / window.innerWidth;
+    const scaleX = (img.naturalWidth || img.width) / window.innerWidth;
+    const scaleY = (img.naturalHeight || img.height) / window.innerHeight;
     const W = 240, H = Math.max(60, Math.round(W * rect.height / rect.width));
     const canvas = document.createElement("canvas");
     canvas.width = W; canvas.height = H;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(img, rect.left * scale, rect.top * scale,
-      rect.width * scale, rect.height * scale, 0, 0, W, H);
+    ctx.drawImage(img, rect.left * scaleX, rect.top * scaleY,
+      rect.width * scaleX, rect.height * scaleY, 0, 0, W, H);
     const data = ctx.getImageData(0, 0, W, H).data;
     const gray = new Uint8Array(W * H);
     const skin = new Uint8Array(W * H);
     for (let i = 0; i < W * H; i++) {
       const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
       gray[i] = (r + g + b) / 3;
+      const cb = 128 - 0.168 * r - 0.331 * g + 0.5 * b;
+      const cr = 128 + 0.5 * r - 0.419 * g - 0.081 * b;
       skin[i] = (r > 95 && g > 40 && b > 20 && r > g && r > b &&
-        Math.abs(r - g) > 15 && Math.max(r, g, b) - Math.min(r, g, b) > 15)
+        Math.abs(r - g) > 15 && Math.max(r, g, b) - Math.min(r, g, b) > 15 &&
+        cb > 77 && cb < 127 && cr > 133 && cr < 173)
         ? 1 : 0;
     }
     // 上半部膚色欄位投影，找臉的左右區塊
     const colCount = new Array(W).fill(0);
-    const yMax = Math.floor(H * 0.68);
+    const yMax = H; // 全畫面掃描，右下/左下角小窗人臉也要偵測
     for (let y = 0; y < yMax; y++)
       for (let x = 0; x < W; x++) if (skin[y * W + x]) colCount[x]++;
-    const thresh = Math.max(4, yMax * 0.12);
+    const thresh = Math.max(3, yMax * 0.05);
     const clusters = [];
     let start = -1;
     for (let x = 0; x <= W; x++) {
       const on = x < W && colCount[x] >= thresh;
       if (on && start < 0) start = x;
       if (!on && start >= 0) {
-        if (x - start >= W * 0.05) clusters.push([start, x]);
+        if (x - start >= W * 0.025) clusters.push([start, x]);
         start = -1;
       }
     }
     const now = Date.now();
-    const cur = clusters.slice(0, 3).map(([x0, x1]) => {
+    const cur = clusters.slice(0, 6).map(([x0, x1]) => {
       let top = H, bottom = 0;
       for (let y = 0; y < yMax; y++)
         for (let x = x0; x < x1; x++)
@@ -398,18 +527,108 @@
       face.cy = (face.top + face.bottom) / 2;
       // 嘴巴區（臉下 1/3）與上一幀的變化量
       if (prevGray && prevGray.length === gray.length) {
-        const my0 = Math.floor(top + (bottom - top) * 0.62);
+        const my0 = Math.floor(top + (bottom - top) * 0.66);
+        const my1 = Math.floor(top + (bottom - top) * 0.95);
+        const mx0 = Math.floor(x0 + (x1 - x0) * 0.28);
+        const mx1 = Math.floor(x0 + (x1 - x0) * 0.72);
         let diff = 0, n = 0;
-        for (let y = my0; y < bottom; y += 2)
-          for (let x = x0 + 2; x < x1 - 2; x += 2) {
+        for (let y = my0; y < my1; y += 1)
+          for (let x = mx0; x < mx1; x += 1) {
             diff += Math.abs(gray[y * W + x] - prevGray[y * W + x]); n++;
           }
         face.motion = n ? diff / n / 255 : 0;
       }
+      // 膚色密度＋輪廓驗證：橢圓填充率與雙眼暗點
+      // （之前 return 寫在密度計算前，density 永遠 undefined，
+      //  全部臉被過濾掉，才一直「偵測不到臉」）
+      let cnt = 0;
+      for (let y = top; y < bottom; y++)
+        for (let x = x0; x < x1; x++) if (skin[y * W + x]) cnt++;
+      face.density = cnt / Math.max(1, (x1 - x0) * (bottom - top));
+      // 輪廓：膚色像素落在內切橢圓內的比例，臉接近橢圓、手/胸不規則
+      const ecx = (x0 + x1) / 2, ecy = (top + bottom) / 2;
+      const erx = Math.max(1, (x1 - x0) / 2), ery = Math.max(1, (bottom - top) / 2);
+      let inEllipse = 0;
+      for (let y = top; y < bottom; y++)
+        for (let x = x0; x < x1; x++)
+          if (skin[y * W + x] &&
+              ((x - ecx) / erx) ** 2 + ((y - ecy) / ery) ** 2 <= 1) inEllipse++;
+      face.ellipseFill = inEllipse / Math.max(1, Math.PI * erx * ery);
+      // 雙眼：臉上半部左右各找暗色區塊（眼睛/眼鏡）
+      const eyeY0 = Math.floor(top + (bottom - top) * 0.25);
+      const eyeY1 = Math.floor(top + (bottom - top) * 0.55);
+      const darkSide = (xa, xb) => {
+        let dark = 0, n = 0;
+        for (let y = eyeY0; y < eyeY1; y++)
+          for (let x = xa; x < xb; x++) { if (gray[y * W + x] < 70) dark++; n++; }
+        return n ? dark / n : 0;
+      };
+      const midX = Math.floor((x0 + x1) / 2);
+      face.eyes = Math.min(darkSide(x0 + 2, midX), darkSide(midX, x1 - 2));
+      // 臉朝向：雙眼暗點重心偏哪邊＝臉轉向哪邊；
+      // 找不到眼睛＋上半部多為頭髮暗色＝後腦勺
+      let darkSumX = 0, darkN = 0, hairDark = 0, hairN = 0;
+      for (let y = eyeY0; y < eyeY1; y++)
+        for (let x = x0 + 2; x < x1 - 2; x++)
+          if (gray[y * W + x] < 70) { darkSumX += x; darkN++; }
+      for (let y = top; y < eyeY1; y++)
+        for (let x = x0 + 2; x < x1 - 2; x++) {
+          if (gray[y * W + x] < 80) hairDark++; hairN++;
+        }
+      const eyeCx = darkN > 3 ? darkSumX / darkN : midX;
+      face.yaw = (eyeCx - midX) / Math.max(1, (x1 - x0) / 2); // -1左 +1右
+      face.backOfHead = darkN <= 3 && hairN > 0 && hairDark / hairN > 0.55;
+      // 五官特徵：兩眼、鼻子、嘴巴、兩耳，各自計分
+      const fh = bottom - top, fw = x1 - x0;
+      const darkRatio = (xa, xb, ya, yb, thr) => {
+        let d = 0, n = 0;
+        for (let y = Math.max(0, ya); y < Math.min(H, yb); y++)
+          for (let x = Math.max(0, xa); x < Math.min(W, xb); x++) {
+            if (gray[y * W + x] < thr) d++; n++;
+          }
+        return n ? d / n : 0;
+      };
+      const skinRatio = (xa, xb, ya, yb) => {
+        let d = 0, n = 0;
+        for (let y = Math.max(0, ya); y < Math.min(H, yb); y++)
+          for (let x = Math.max(0, xa); x < Math.min(W, xb); x++) {
+            if (skin[y * W + x]) d++; n++;
+          }
+        return n ? d / n : 0;
+      };
+      // 兩眼：上半部左右暗點
+      face.eyeL = darkRatio(x0 + fw * 0.12, midX - 1, eyeY0, eyeY1, 70);
+      face.eyeR = darkRatio(midX + 1, x1 - fw * 0.12, eyeY0, eyeY1, 70);
+      // 鼻子：中央垂直帶亮暗交界（鼻樑亮、鼻翼影）
+      face.nose = darkRatio(midX - fw * 0.08, midX + fw * 0.08,
+        top + fh * 0.45, top + fh * 0.72, 110);
+      // 嘴巴：下半部中央暗/紅區
+      face.mouth = darkRatio(midX - fw * 0.22, midX + fw * 0.22,
+        top + fh * 0.68, top + fh * 0.92, 90);
+      // 兩耳：臉左右邊緣中段膚色突出
+      face.earL = skinRatio(x0 - fw * 0.12, x0 + fw * 0.06,
+        top + fh * 0.35, top + fh * 0.65);
+      face.earR = skinRatio(x1 - fw * 0.06, x1 + fw * 0.12,
+        top + fh * 0.35, top + fh * 0.65);
+      face.featureScore =
+        (face.eyeL > 0.02 ? 1 : 0) + (face.eyeR > 0.02 ? 1 : 0) +
+        (face.nose > 0.03 ? 1 : 0) + (face.mouth > 0.03 ? 1 : 0) +
+        (face.earL > 0.15 ? 1 : 0) + (face.earR > 0.15 ? 1 : 0);
+      face.facing = face.backOfHead ? "back"
+        : face.yaw < -0.22 ? "left"
+        : face.yaw > 0.22 ? "right" : "front";
       return face;
-    }).filter((f) => f.bottom > f.top);
+    }).filter((f) => f.bottom > f.top &&
+      (f.right - f.left) > 0.025 && (f.right - f.left) < 0.6 &&
+      (f.bottom - f.top) > 0.04 && f.density > 0.2 && f.ellipseFill > 0.35 &&
+      (f.backOfHead || f.featureScore >= 1));
     prevGray = gray;
-    if (!cur.length) { faceDbg({ reason: "膚色偵測不到臉" }); return; }
+    faceEngine = "膚色輪廓";
+    if (!cur.length) {
+      faceDbg({ reason: "引擎：膚色輪廓，偵測不到臉" +
+        (meshFailReason ? "（Mesh：" + meshFailReason + "）" : "") });
+      return;
+    }
     updateSpeaker(cur, now, true);
   }
 
@@ -419,14 +638,22 @@
         Math.abs(t.cx - face.cx) < Math.abs((best || { cx: 9 }).cx - face.cx)
           ? t : best, null);
       if (prev && Math.abs(prev.cx - face.cx) < 0.18) {
+        if (face.mouthOpen != null && prev.mouthOpen != null) {
+          face.motion = Math.abs(face.mouthOpen - prev.mouthOpen) * 3;
+        }
         face.score = prev.score * 0.4 + (byMotion
-          ? (face.motion || 0) * 3
+          ? (face.motion || 0) * 8
           : Math.abs((face.bottom - face.top) - (prev.bottom - prev.top)) * 8 +
             (Math.abs(face.cx - prev.cx) + Math.abs(face.cy - prev.cy)) * 6);
         for (const k of ["left", "top", "right", "bottom", "cx", "cy"]) {
-          face[k] = prev[k] * 0.5 + face[k] * 0.5;
+          face[k] = prev[k] * 0.75 + face[k] * 0.25;
         }
       }
+    }
+    // 離群拒絕：跟上一輪講話者差太遠的新區塊（手、胸口膚色）不算臉
+    if (lastFace && Date.now() - lastFace.at < 4000) {
+      const near = cur.filter((f) => Math.abs(f.cx - lastFace.cx) < 0.22);
+      if (near.length) cur = near;
     }
     trackedFaces = cur;
     const sorted = [...cur].sort((a, b) => b.score - a.score);
@@ -435,14 +662,25 @@
     if (!current) speakerKey = faceKey(top);
     else if (faceKey(top) !== speakerKey &&
              top.score > Math.max(0.004, current.score * 1.1)) {
-      speakerKey = faceKey(top);
-    }
+      // 連續 4 輪都贏才換講話者，單人雜訊不跳
+      if (challenger.key === faceKey(top)) challenger.count++;
+      else challenger = { key: faceKey(top), count: 1 };
+      if (challenger.count >= 4) {
+        speakerKey = faceKey(top);
+        challenger = { key: null, count: 0 };
+        bubbleSideLock = null;
+      }
+    } else challenger = { key: null, count: 0 };
     lastFace = cur.find((f) => faceKey(f) === speakerKey) || top;
     faceDbg({
       faces: cur.length,
       speakerCx: Math.round(lastFace.cx * 100),
-      scores: cur.map((f) => Math.round(f.cx * 100) + ":" +
-        f.score.toFixed(3)).join(" "),
+      engine: faceEngine,
+      scores: "引擎 " + faceEngine +
+        (faceEngine !== "3D Face Mesh" && meshFailReason
+          ? "（Mesh 失敗：" + meshFailReason + "）" : "") + " " +
+        cur.map((f) => Math.round(f.cx * 100) + ":" +
+          f.score.toFixed(3)).join(" "),
     });
   }
 
@@ -461,12 +699,16 @@
     }
     detecting = true;
     try {
+      // 3D Face Mesh 第一優先，失敗/無臉退回自寫輪廓版
+      if (await detectFacesByMesh(video).catch(() => false)) return;
+      await detectFacesBySkin(video);
+      return;
       if (typeof FaceDetector === "undefined") {
         await detectFacesBySkin(video);
         return;
       }
       if (!faceDetector) {
-        faceDetector = new FaceDetector({ fastMode: false, maxDetectedFaces: 3 });
+        faceDetector = new FaceDetector({ fastMode: false, maxDetectedFaces: 6 });
       }
       const faces = await faceDetector.detect(video);
       if (!faces || !faces.length) { faceDbg({ reason: "偵測不到臉" }); return; }
@@ -503,7 +745,7 @@
                Math.abs(face.cy - prev.cy)) * 6;
           }
           for (const k of ["left", "top", "right", "bottom", "cx", "cy"]) {
-            face[k] = prev[k] * 0.5 + face[k] * 0.5;
+            face[k] = prev[k] * 0.75 + face[k] * 0.25;
           }
         }
         return face;
@@ -519,7 +761,7 @@
                  top.score > Math.max(0.004, current.score * 1.1)) {
         if (challenger.key === faceKey(top)) challenger.count++;
         else challenger = { key: faceKey(top), count: 1 };
-        if (challenger.count >= 1) {
+        if (challenger.count >= 3) {
           speakerKey = faceKey(top);
           challenger = { key: null, count: 0 };
         }
@@ -573,19 +815,100 @@
     const GAP = 0.07;
     const roomRight = 1 - lastFace.right - GAP;
     const roomLeft = lastFace.left - GAP;
-    const side = roomRight >= 0.3 ? "right" : "left"; // 右上會遮臉就改左上
-    const room = side === "right" ? roomRight : roomLeft;
-    return {
-      side,
-      top: Math.max(2, Math.min(40, lastFace.top * 100 - 14)),
-      maxWidth: Math.max(22, Math.min(42, room * 100)),
-      anchor: side === "right"
-        ? { left: Math.min(95, (lastFace.right + GAP) * 100) }
-        : { right: Math.min(95, (1 - lastFace.left + GAP) * 100) },
+    // 依臉朝向放框：朝左放左邊、朝右放右邊、正面右上、後腦勺上方；
+    // 朝向那邊空間不足才換邊，選定後鎖定防橫跳
+    const facingSide = lastFace.facing === "left" ? "left"
+      : lastFace.facing === "right" ? "right" : null;
+    // 左右兩人朝向不同：框邊依目前講話者各自記憶，不共用
+    let side = speakerSide[speakerKey] || bubbleSideLock;
+    if (facingSide && side !== facingSide &&
+        (facingSide === "left" ? roomLeft : roomRight) >= 0.2) {
+      side = facingSide;
+    }
+    if (!side || (side === "right" && roomRight < 0.16) ||
+        (side === "left" && roomLeft < 0.16)) {
+      side = roomRight >= 0.3 ? "right" : "left";
+    }
+    // 最高原則：對話框絕對不能擋到臉。逐一試候選位置（原邊→換邊→
+    // 上移→下移→縮小放臉上方），預估框矩形與所有偵測到的臉
+    // （trackedFaces，各外擴 2%）重疊就淘汰，寧可離人遠也不能遮臉。
+    const faces = (trackedFaces && trackedFaces.length)
+      ? trackedFaces : [lastFace];
+    // 兩人講話：框要避開兩個人的臉，移到另一人身上也不行；
+    // 每張臉外擴 5% 安全邊，重疊就淘汰
+    const overlapsFace = (r) => faces.some((f) =>
+      r.left < (f.right + 0.08) * 100 && r.right > (f.left - 0.08) * 100 &&
+      r.top < (f.bottom + 0.08) * 100 && r.bottom > (f.top - 0.08) * 100);
+    const baseTop = Math.max(2, Math.min(40, lastFace.top * 100 - 14));
+    const EST_H = 62; // 框高預估（% 播放器高），高估才不會實際遮臉
+    const candidate = (sd, top, maxW) => {
+      // 錨點量化到 4% 一格，小移動不跟著跳；且框不超出畫面
+      let leftPct = sd === "right"
+        ? Math.round((lastFace.right + GAP) * 25) * 4
+        : 100 - maxW - Math.round((1 - lastFace.left + GAP) * 25) * 4;
+      leftPct = Math.max(1, Math.min(99 - maxW, leftPct));
+      const rect = { left: leftPct, right: leftPct + maxW,
+                     top, bottom: top + EST_H };
+      return { side: sd, top, maxWidth: maxW,
+               anchor: sd === "right" ? { left: leftPct }
+                                      : { right: 100 - leftPct - maxW },
+               rect, bad: overlapsFace(rect) };
     };
+    const other = side === "right" ? "left" : "right";
+    const roomOf = (sd) => sd === "right" ? roomRight : roomLeft;
+    const widthOf = (sd) => Math.max(22, Math.min(42, roomOf(sd) * 100));
+    const corner = (leftPct, top, maxW) => {
+      const rect = { left: leftPct, right: leftPct + maxW,
+                     top, bottom: top + EST_H };
+      return { side: leftPct < 50 ? "left" : "right", top, maxWidth: maxW,
+               anchor: { left: leftPct }, rect, bad: overlapsFace(rect) };
+    };
+    const tries = [
+      candidate(side, baseTop, widthOf(side)),
+      candidate(other, baseTop, widthOf(other)),
+      candidate(side, 2, widthOf(side)),
+      candidate(other, 2, widthOf(other)),
+      candidate(side, Math.min(52, lastFace.bottom * 100 + 4), widthOf(side)),
+      candidate(other, Math.min(52, lastFace.bottom * 100 + 4), widthOf(other)),
+      // 四角空位（避開兩張臉）
+      corner(1, 2, 30), corner(69, 2, 30),
+      corner(1, 52, 30), corner(69, 52, 30),
+      corner(35, 2, 30), corner(35, 52, 30),
+      // 縮小再試四角
+      corner(1, 2, 22), corner(77, 2, 22),
+      corner(1, 52, 22), corner(77, 52, 22),
+    ];
+    let chosen = tries.find((t) => !t.bad);
+    if (!chosen) {
+      // 兩邊都擠：縮小框寬，放講話者臉上方空位
+      const maxW = 24;
+      const leftPct = Math.max(1, Math.min(99 - maxW, lastFace.cx * 100 - maxW / 2));
+      const rect = { left: leftPct, right: leftPct + maxW,
+                     top: 2, bottom: 2 + EST_H };
+      chosen = { side, top: 2, maxWidth: maxW,
+                 anchor: { left: leftPct }, rect, bad: overlapsFace(rect) };
+      if (chosen.bad) {
+        // 最後手段：所有候選裡重疊面積最小者（實務上幾乎不會走到）
+        const overlapArea = (r) => faces.reduce((sum, f) => {
+          const w = Math.max(0, Math.min(r.right, f.right * 100) -
+                                 Math.max(r.left, f.left * 100));
+          const h = Math.max(0, Math.min(r.bottom, f.bottom * 100) -
+                                 Math.max(r.top, f.top * 100));
+          return sum + w * h;
+        }, 0);
+        chosen = [...tries, chosen]
+          .sort((a, b) => overlapArea(a.rect) - overlapArea(b.rect))[0];
+      }
+    }
+    bubbleSideLock = chosen.side;
+    if (speakerKey) speakerSide[speakerKey] = chosen.side;
+    return { side: chosen.side, top: chosen.top,
+             maxWidth: chosen.maxWidth, anchor: chosen.anchor };
   }
 
 
+  let bubbleSideLock = null;
+  const speakerSide = {}; // 每位講話者各自的框邊（依其朝向）
   let lastOverlayKey = "";
   function showOverlay(mainText, origText) {
     const key = [mainText, origText, settings.subScale, settings.subBottom,
@@ -625,15 +948,21 @@
         Math.ceil(textLen * fontPx * 0.98 / Math.max(bubbleW - 40, 90)));
       let estH = estLines * fontPx * 1.4 + 34;
       if (settings.subVertical !== false) {
-        // 直排：先定高度上限，每欄字數固定，欄數決定框寬
-        const maxH = playerH * 0.44; // 直排框不要太長，符合對話框比例
-        const perColMax = Math.max(6, Math.floor((maxH - 130) / (fontPx * 1.22)));
-        const cols = Math.max(1, Math.ceil(textLen / perColMax));
-        // 欄位平均分配，避免最後一欄只剩一個字
+        // 先數有幾個字，再算框：欄數×每欄字數精確包住全部文字，
+        // 框寬不夠就先縮字，字不超出框
+        const maxH = playerH * 0.44;
+        let perColMax = Math.max(6, Math.floor((maxH - 130) / (fontPx * 1.22)));
+        let cols = Math.max(1, Math.ceil(textLen / perColMax));
+        let needW = cols * fontPx * 2.35 + 190;
+        while (needW > availPx && fontPx > 10) {
+          fontPx *= 0.88;
+          perColMax = Math.max(6, Math.floor((maxH - 130) / (fontPx * 1.22)));
+          cols = Math.max(1, Math.ceil(textLen / perColMax));
+          needW = cols * fontPx * 2.35 + 190;
+        }
         const perCol = Math.max(1, Math.ceil(textLen / cols));
-        bubbleW = Math.round(Math.min(availPx,
-          cols * fontPx * 1.75 + 120));
-        estH = Math.min(maxH, Math.min(textLen, perCol) * fontPx * 1.22 + 120);
+        bubbleW = Math.round(Math.min(availPx, needW));
+        estH = Math.min(maxH, Math.min(textLen, perCol) * fontPx * 1.22 + 84);
         estLines = cols;
       }
       if (estH > playerH * 0.62) {
@@ -725,13 +1054,28 @@
     const mainPx = settings.subStyle === "bubble" ? fontPx : base;
     overlayMain.style.fontSize = mainPx + "px";
     overlayOrig.style.fontSize = mainPx * 0.72 + "px";
-    // 直排時所有括號自動旋轉，匹配直排正常顯示
+    // 直排時所有類型括號自動旋轉，符合中文豎排直排版面：
+    // 圓括號/引號/書名號/方括號/大括號/六角括號/尖括號/半形全形全含
+    const BRACKETS = /[（）()「」『』【】〔〕〈〉《》\[\]［］{}｛｝〖〗«»‹›<>＜＞]/g;
+    // 中文直排標點正確編排：破折號/刪節號轉直、冒號分號點轉直向、
+    // 句號逗號頓號靠右上、驚嘆問號直立
+    const punctSpan = (c) => {
+      if ("—－-…".includes(c))
+        return '<span style="display:inline-block;writing-mode:horizontal-tb;transform:rotate(90deg)">' + c + "</span>";
+      if ("：；:;".includes(c))
+        return '<span style="display:inline-block;writing-mode:horizontal-tb;transform:rotate(90deg)">' + c + "</span>";
+      if ("。、，,.".includes(c))
+        return '<span style="display:inline-block;transform:translate(0.28em,-0.28em)">' + c + "</span>";
+      return c;
+    };
     const setText = (el, t) => {
-      if (settings.subVertical !== false && t && /[（）「」『』【】〔〕〈〉《》\[\]［］]/.test(t)) {
-        el.innerHTML = t.replace(/&/g, "&amp;").replace(/</g, "&lt;")
-          .replace(/[（）「」『』【】〔〕〈〉《》\[\]［］]/g,
-            (c) => '<span style="display:inline-block;transform:rotate(90deg)">' +
-              c + "</span>");
+      if (settings.subVertical !== false && t && (BRACKETS.test(t) || /[—－…：；:;。、，]/.test(t))) {
+        BRACKETS.lastIndex = 0;
+        // 單趟處理：先跳脫再一次換括號+標點，避免 span 標籤被二次匹配外洩
+        el.innerHTML = t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/[（）()「」『』【】〔〕〈〉《》\[\]［］{}｛｝〖〗«»‹›＜＞—－…：；:;。、，]/g,
+            (c) => "—－…：；:;。、，".includes(c) ? punctSpan(c)
+              : '<span style="display:inline-block;writing-mode:horizontal-tb;transform:rotate(90deg)">' + c + "</span>");
       } else el.textContent = t || "";
     };
     setText(overlayMain, mainText || "");

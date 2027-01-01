@@ -39,3 +39,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 });
+
+// 3D Face Mesh：offscreen document 執行（content script 載 ESM/WASM 會被頁面 CSP 擋）
+let offscreenPromise = null;
+async function ensureOffscreen() {
+  if (await chrome.offscreen.hasDocument()) return;
+  if (!offscreenPromise) {
+    offscreenPromise = chrome.offscreen.createDocument({
+      url: "mesh.html",
+      reasons: ["WORKERS"],
+      justification: "MediaPipe Face Landmarker 3D 人臉偵測（本機處理）",
+    }).finally(() => { offscreenPromise = null; });
+  }
+  await offscreenPromise;
+}
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === "meshDetect" && sender.tab) {
+    (async () => {
+      await ensureOffscreen();
+      return chrome.runtime.sendMessage(
+        { type: "meshDetectOffscreen", dataUrl: msg.dataUrl });
+    })()
+      .then((res) => sendResponse(res || { error: "offscreen 無回應" }))
+      .catch((e) => sendResponse(
+        { error: String(e && e.message || e).slice(0, 120) }));
+    return true;
+  }
+});

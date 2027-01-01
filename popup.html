@@ -78,7 +78,7 @@
     font-size: 13px; font-weight: 600; cursor: pointer;
   }
   .ai-btn:hover { border-color: #cc0000; color: #cc0000; }
-  body.subs-off .subs-body { opacity: .35; pointer-events: none; }
+  body.subs-off .subs-body { opacity: .55; }
   input[type="text"], input[type="password"] {
     width: 100%; padding: 8px; border-radius: 8px;
     border: 1px solid #ccc; font-size: 13px; background: #fff; color: #0f0f0f;
@@ -120,14 +120,26 @@
     .tab-btn { background: #333; color: #f1f1f1; }
     .tab-btn.active { background: #fff; color: #111; }
   }
+  /* 抽屜式 UI：點標題展開／收起，不靠程式也能切 */
+  .drawer-toggle { display: none; }
+  .drawer-head { display: flex; justify-content: space-between; align-items: center;
+    background: #111; color: #fff; border-radius: 12px; padding: 11px 14px;
+    font-size: 15px; font-weight: 700; cursor: pointer; margin: 8px 0 10px; }
+  .drawer-arrow { transition: transform .2s; }
+  .drawer-body { display: none; padding: 2px 2px 10px; }
+  #drawerSpeed:checked ~ #tabSpeed { display: block; }
+  #drawerSubs:checked ~ #tabSubs { display: block; }
+  #drawerSpeed:checked + .drawer-head .drawer-arrow { transform: rotate(180deg); }
+  #drawerSubs:checked + .drawer-head .drawer-arrow { transform: rotate(180deg); }
+  @media (prefers-color-scheme: dark) {
+    .drawer-head { background: #fff; color: #111; }
+  }
 </style>
 </head>
 <body>
-  <div class="tabs">
-    <button class="tab-btn active" id="tabBtnSpeed" type="button">影片加速</button>
-    <button class="tab-btn" id="tabBtnSubs" type="button">字幕設定</button>
-  </div>
-  <div id="tabSpeed">
+  <input type="checkbox" id="drawerSpeed" class="drawer-toggle" checked>
+  <label class="drawer-head" for="drawerSpeed">影片加速<span class="drawer-arrow">▾</span></label>
+  <div id="tabSpeed" class="drawer-body">
   <div class="header">
     <div class="title">固定倍速</div>
     <label class="switch" title="開啟／關閉固定倍速">
@@ -150,7 +162,9 @@
   </label>
 
   </div>
-  <div id="tabSubs" style="display:none">
+  <input type="checkbox" id="drawerSubs" class="drawer-toggle">
+  <label class="drawer-head" for="drawerSubs">字幕設定<span class="drawer-arrow">▾</span></label>
+  <div id="tabSubs" class="drawer-body">
   <div class="header">
     <div class="title">繁體中文字幕</div>
     <label class="switch" title="開啟／關閉自動繁中字幕">
@@ -271,6 +285,7 @@
     <button class="ai-btn" id="aiModelBtn">啟用／下載 Chrome AI 翻譯模型</button>
     <div class="hint" id="aiModelHint">第一次用 AI 翻譯要下載語言包（每個語言一次），按上面按鈕下載。需要桌面版 Chrome 138 以上。</div>
   </div>
+
 
   <p class="hint">非繁中影片會自動開字幕並翻成繁體中文；已是繁中就直接開原生字幕。影片完全沒有字幕軌時無法翻譯。</p>
 
