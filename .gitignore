@@ -1,3 +1,7 @@
 preview/
 *.zip
 .DS_Store
+# MediaPipe 模型檔：安裝時由 tools/fetch-mediapipe.mjs 下載並驗證 checksum，不進 repo
+vendor/mediapipe/vision_bundle.mjs
+vendor/mediapipe/face_landmarker.task
+vendor/mediapipe/wasm/
